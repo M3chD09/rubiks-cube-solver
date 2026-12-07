@@ -16,9 +16,15 @@ const COMBINATIONS = 70;
 const INITIAL_WORK = 2_000_000;
 const FALLBACK_WORK = 14_000_000;
 // These limits are in counted search operations, including rejected candidates.
-const SET_IMPROVEMENT_WORK = 800_000_000;
+const SET_IMPROVEMENT_WORK = 1_080_000_000;
 const WIDE_WORK = 17_000_000;
-const CUBE_IMPROVEMENT_WORK = 200_000_000;
+const QUICK_BRIDGE_WORK = 38_000_000;
+const REFINE_WORK = 61_000_000;
+const EXTENDED_BRIDGE_WORK = 350_000_000;
+const STAGGERED_BRIDGE_WORK = 32_000_000;
+const OFFSET_BRIDGE_WORK = 350_000_000;
+const BALANCED_BRIDGE_WORK = 34_000_000;
+const RESCUE_BRIDGE_WORK = 120_000_000;
 const POLISH_WORK = 1_500_000;
 const FULL_SCORE_LENGTH = 14;
 
@@ -215,7 +221,28 @@ function makePhase1Canonical() {
     // position is in that layer.
     for (let pos = 0; pos < 11; pos++) if ((mask ^ 0xf00) & (1 << pos)) sliceFlip[i] |= 1 << (10 - pos);
   }
+  // Most corner orientations pick a unique yaw before the edges are compared.
+  const uniqueYaw = new Int8Array(TWISTS).fill(-1);
+  const leastTwist = new Uint16Array(TWISTS);
+  for (let twist = 0; twist < TWISTS; twist++) {
+    let minimum = TWISTS;
+    for (let yaw = 0; yaw < 4; yaw++) {
+      const candidate = twists[yaw][twist];
+      if (candidate === minimum) uniqueYaw[twist] = -1;
+      if (candidate < minimum) {
+        minimum = candidate;
+        uniqueYaw[twist] = yaw;
+      }
+    }
+    leastTwist[twist] = minimum;
+  }
   return (twist, flip, slice) => {
+    const yaw = uniqueYaw[twist];
+    if (yaw >= 0) {
+      const s = slices[yaw][slice];
+      const f = flips[yaw][flip] ^ ((yaw & 1) ? sliceFlip[s] : 0);
+      return ((leastTwist[twist] * FLIPS + f) * SLICES + s) * 4 + yaw;
+    }
     let bestTwist = twist;
     let bestRest = flip * SLICES + slice;
     let rotation = 0;
@@ -244,11 +271,11 @@ function phase1Suffixes(twistMove, flipMove, sliceMove, length, canonical) {
   const previous = Array.from({ length: 6 }, (_, face) => ALL.filter(move =>
     FACE[move] !== face && FACE[move] !== face + 3));
   const beforeTerminal = ALL.filter(move => FACE[move] !== FACE[terminal[0]]);
-  function count(left, last) {
-    if (left === 0) return 1;
-    return previous[last].reduce((sum, move) => sum + count(left - 1, FACE[move]), 0);
+  let counts = [1, 1, 1, 1, 1, 1];
+  for (let depth = 0; depth < length - 2; depth++) {
+    counts = previous.map(moves => moves.reduce((sum, move) => sum + counts[FACE[move]], 0));
   }
-  const size = terminal.length * beforeTerminal.reduce((sum, move) => sum + count(length - 2, FACE[move]), 0);
+  const size = terminal.length * beforeTerminal.reduce((sum, move) => sum + counts[FACE[move]], 0);
   const keyBits = SUFFIX_KEY_BITS + 2 * (SUFFIX_LENGTH - length);
   const keyMask = (1 << keyBits) - 1;
   const bucketCount = 2 ** (32 - keyBits);
@@ -256,42 +283,64 @@ function phase1Suffixes(twistMove, flipMove, sliceMove, length, canonical) {
   const keys = new Uint16Array(size);
   const words = new Uint32Array(size);
   const occupied = new Uint8Array((SUFFIX_FILTER_MASK + 1) / 8);
-  let filling = false;
+  // The seven-turn table needs a second filter to keep most misses out of the buckets.
+  const upperOccupied = length === SUFFIX_LENGTH ? new Uint8Array(occupied.length) : null;
+  // Keep keys in traversal order so the fill pass only has to replay the words.
+  const hashes = new Uint32Array(size);
+  const rotations = new Uint8Array(Math.ceil(size / 4));
+  let row = 0;
 
-  function walk(twist, flip, slice, left, last, word) {
-    if (left === 0) {
-      const representative = canonical(twist, flip, slice);
-      const key = suffixHash((representative / 4) >>> 0);
-      const bucket = key >>> keyBits;
-      if (filling) {
-        const slot = --buckets[bucket];
-        keys[slot] = key & keyMask;
-        words[slot] = word * 4 + (representative & 3);
-      } else {
-        buckets[bucket]++;
-        const bit = key & SUFFIX_FILTER_MASK;
-        occupied[bit >>> 3] |= 1 << (bit & 7);
-      }
-      return;
-    }
+  function index(twist, flip, slice, left, last) {
     const t = twist * 18;
     const f = flip * 18;
     const s = slice * 18;
     const moves = last === 6 ? terminal : left === length - 1 ? beforeTerminal : previous[last];
+    if (left === 1) {
+      for (const move of moves) {
+        const back = INVERSE[move];
+        const representative = canonical(twistMove[t + back], flipMove[f + back], sliceMove[s + back]);
+        const key = suffixHash((representative / 4) >>> 0);
+        hashes[row] = key;
+        rotations[row >>> 2] |= (representative & 3) << ((row & 3) * 2);
+        row++;
+        buckets[key >>> keyBits]++;
+        const bit = key & SUFFIX_FILTER_MASK;
+        occupied[bit >>> 3] |= 1 << (bit & 7);
+        if (upperOccupied) upperOccupied[key >>> 11] |= 1 << ((key >>> 8) & 7);
+      }
+      return;
+    }
     for (const move of moves) {
       const back = INVERSE[move];
-      walk(twistMove[t + back], flipMove[f + back], sliceMove[s + back], left - 1, FACE[move], word * 18 + move);
+      index(twistMove[t + back], flipMove[f + back], sliceMove[s + back], left - 1, FACE[move]);
     }
+  }
+
+  function fill(left, last, word) {
+    const moves = last === 6 ? terminal : left === length - 1 ? beforeTerminal : previous[last];
+    const prefix = word * 18;
+    if (left === 1) {
+      for (const move of moves) {
+        const key = hashes[row];
+        const rotation = (rotations[row >>> 2] >>> ((row & 3) * 2)) & 3;
+        const slot = --buckets[key >>> keyBits];
+        keys[slot] = key & keyMask;
+        words[slot] = (prefix + move) * 4 + rotation;
+        row++;
+      }
+      return;
+    }
+    for (const move of moves) fill(left - 1, FACE[move], prefix + move);
   }
 
   // A yaw around U/D can send any terminal quarter turn to R or R'. Keep
   // that terminal move fixed when ordering commuting opposite turns.
-  walk(0, 0, SOLVED_SLICE, length, 6, 0);
+  index(0, 0, SOLVED_SLICE, length, 6);
   for (let i = 1; i < bucketCount; i++) buckets[i] += buckets[i - 1];
   buckets[bucketCount] = size;
-  filling = true;
-  walk(0, 0, SOLVED_SLICE, length, 6, 0);
-  return { buckets, keys, words, occupied, keyBits, keyMask };
+  row = 0;
+  fill(length, 6, 0);
+  return { buckets, keys, words, occupied, upperOccupied, keyBits, keyMask };
 }
 
 function phase2Tables(group) {
@@ -510,6 +559,23 @@ function rightPhase1(cube) {
   return { slice, twist: rightOrientations(TWISTS, 3, cube.cp, cube.co), flip: rightOrientations(FLIPS, 2, cube.ep, cube.eo) };
 }
 
+function suffixTurnMasks(orientationMove, sliceMove, distance) {
+  const masks = new Uint32Array(distance.length);
+  for (let orientation = 0; orientation < orientationMove.length / 18; orientation++) {
+    for (let s = 0; s < SLICES; s++) {
+      let mask = 0;
+      for (const move of ALL) {
+        const back = INVERSE[move];
+        const t1 = orientationMove[orientation * 18 + back];
+        const s1 = sliceMove[s * 18 + back];
+        if (distance[t1 * SLICES + s1] <= SUFFIX_LENGTH) mask |= 1 << move;
+      }
+      masks[orientation * SLICES + s] = mask;
+    }
+  }
+  return masks;
+}
+
 function makeSolver() {
   const twistMove = orientationMoves(TWISTS, 3, 'cp', 'co');
   const flipMove = orientationMoves(FLIPS, 2, 'ep', 'eo');
@@ -517,6 +583,8 @@ function makeSolver() {
   const twistSlice = pairedDistances(twistMove, sliceMove, SLICES, 18, 0, SOLVED_SLICE);
   const flipSlice = pairedDistances(flipMove, sliceMove, SLICES, 18, 0, SOLVED_SLICE);
   const twistFlip = pairedDistances(twistMove, flipMove, FLIPS, 18);
+  const twistRetreat = suffixTurnMasks(twistMove, sliceMove, twistSlice);
+  const flipRetreat = suffixTurnMasks(flipMove, sliceMove, flipSlice);
   const canonical = makePhase1Canonical();
   const suffixes = phase1Suffixes(twistMove, flipMove, sliceMove, SUFFIX_LENGTH, canonical);
   const bridgeSix = phase1Suffixes(twistMove, flipMove, sliceMove, 6, canonical);
@@ -623,6 +691,7 @@ function makeSolver() {
     const bit = key & SUFFIX_FILTER_MASK;
     remaining -= 10;
     if ((occupied[bit >>> 3] & (1 << (bit & 7))) === 0) return;
+    if ((suffixes.upperOccupied[key >>> 11] & (1 << ((key >>> 8) & 7))) === 0) return;
     const bucket = key >>> keyBits;
     const end = buckets[bucket + 1];
     const start = buckets[bucket];
@@ -890,7 +959,11 @@ function makeSolver() {
     }
   }
 
-  function bridge(cube, incumbent, allowance) {
+  function bridge(cube, incumbent, allowance, plan = 'quick') {
+    const extended = plan === 'extended' || plan === 'offset';
+    let target = 16;
+    if (plan === 'quick') target = Math.min(18, incumbent.length - 1);
+    else if (extended || plan === 'staggered' || plan === 'rescue') target = incumbent.length - 1;
     if (allowance <= 0 || incumbent.length <= 16) return { moves: incumbent, spent: 0 };
     best = incumbent;
     bestLength = best.length;
@@ -924,6 +997,7 @@ function makeSolver() {
       const bit = key & SUFFIX_FILTER_MASK;
       remaining -= 2;
       if (!(table.occupied[bit >>> 3] & (1 << (bit & 7)))) return;
+      if (table.upperOccupied && !(table.upperOccupied[key >>> 11] & (1 << ((key >>> 8) & 7)))) return;
       const bucket = key >>> table.keyBits;
       const start = table.buckets[bucket];
       const end = table.buckets[bucket + 1];
@@ -995,15 +1069,27 @@ function makeSolver() {
         const f = transformed.flip[flip];
         const s = transformed.slice[sliceIndex];
         if (extend) {
-          for (const move of ALL) {
-            if (remaining < 0 || bestLength <= 16) break;
+          let next = twistRetreat[t * SLICES + s] & flipRetreat[f * SLICES + s];
+          remaining -= 4;
+          while (next !== 0 && remaining >= 0 && bestLength > target) {
+            const bit = next & -next;
+            next ^= bit;
+            const move = 31 - Math.clz32(bit);
             const back = INVERSE[move];
-            const representative = canonical(twistMove[t * 18 + back], flipMove[f * 18 + back], sliceMove[s * 18 + back]);
+            const t1 = twistMove[t * 18 + back];
+            const f1 = flipMove[f * 18 + back];
+            const s1 = sliceMove[s * 18 + back];
+            remaining -= 3;
+            if (twistFlip[t1 * FLIPS + f1] > SUFFIX_LENGTH) continue;
+            const representative = canonical(t1, f1, s1);
             remaining -= 7;
             match(suffixes, 8, suffixHash((representative / 4) >>> 0), representative, word, move);
           }
           return;
         }
+        remaining -= 3;
+        if (twistSlice[t * SLICES + s] > SUFFIX_LENGTH || flipSlice[f * SLICES + s] > SUFFIX_LENGTH ||
+            twistFlip[t * FLIPS + f] > SUFFIX_LENGTH) return;
         const representative = canonical(t, f, s);
         const key = suffixHash((representative / 4) >>> 0);
         remaining -= 7;
@@ -1018,44 +1104,65 @@ function makeSolver() {
       const f = flip * 18;
       const s = sliceIndex * 18;
       for (const move of next) {
-        if (remaining < 0 || bestLength <= 16) break;
+        if (remaining < 0 || bestLength <= target) break;
         walk(twistMove[t + move], flipMove[f + move], sliceMove[s + move], left - 1, FACE[move], word * 18 + move);
       }
     }
 
     const orders = plainViews(cube).map(view => ({ view, transformed: rightPhase1(invert(view.state)) }));
     function scan(split = -1) {
-      for (let second = 0; second < 15 && remaining >= 0 && bestLength > 16; second++) {
+      for (let second = 0; second < 15 && remaining >= 0 && bestLength > target; second++) {
         for (const first of ENTER) {
           const move = NEXT_FACE[FACE[first]][second];
+          if (plan === 'extended' && (FACE[move] !== FACE[first] + 3 || move % 3 !== first % 3)) continue;
+          const third = split < 0 ? -1 : NEXT1[FACE[move]][split];
+          if (third === undefined) continue;
+          if (plan === 'extended' && third % 3 !== 1) continue;
+          if (plan === 'offset' && (FACE[third] !== FACE[move] + 3 || FACE[first] === FACE[third] ||
+              move % 3 !== first % 3 || third % 3 !== first % 3)) continue;
+          if (plan === 'balanced' && (third !== first || !PHASE2.includes(move))) continue;
+          if (plan === 'rescue' && (FACE[move] % 3 !== 0 || move % 3 === 1)) continue;
           const twist = twistMove[twistMove[first] * 18 + move];
           const flip = flipMove[flipMove[first] * 18 + move];
           const sliceIndex = sliceMove[sliceMove[SOLVED_SLICE * 18 + first] * 18 + move];
           for (const order of orders) {
-            if (remaining < 0 || bestLength <= 16) break;
+            if (remaining < 0 || bestLength <= target) break;
             orientation = order.view;
             transformed = order.transformed;
             if (split < 0) {
               walk(twist, flip, sliceIndex, prefixLength - 2, FACE[move], first * 18 + move);
               continue;
             }
-            const third = NEXT1[FACE[move]][split];
-            if (third === undefined) continue;
             walk(twistMove[twist * 18 + third], flipMove[flip * 18 + third], sliceMove[sliceIndex * 18 + third],
               prefixLength - 3, FACE[third], (first * 18 + move) * 18 + third);
           }
         }
       }
     }
-    for (const [length, expandedTail] of [[3, false], [4, false], [5, false], [3, true]]) {
-      prefixLength = length;
-      extend = expandedTail;
-      scan();
-    }
-    extend = false;
-    for (let i = 0; i < 15 && remaining >= 0 && bestLength > 16; i++) {
+    if (plan === 'staggered') {
+      // Move the subgroup block closer to one end before doing the longer splits.
+      extend = true;
+      for (const length of [4, 5]) {
+        prefixLength = length;
+        scan();
+      }
+    } else if (extended) {
+      // Look for same-direction commuting quarter turns at the subgroup boundary
+      // or one move farther out.
+      prefixLength = 7;
+      extend = true;
+      for (let i = 0; i < 15 && remaining >= 0 && bestLength > target; i++) scan((i * 7) % 15);
+    } else {
+      if (plan === 'quick') {
+        for (const [length, expandedTail] of [[3, false], [4, false], [5, false], [3, true]]) {
+          prefixLength = length;
+          extend = expandedTail;
+          scan();
+        }
+      }
+      extend = false;
       prefixLength = 6;
-      scan((i * 7) % 15);
+      for (let i = 0; i < 15 && remaining >= 0 && bestLength > target; i++) scan((i * 7) % 15);
     }
     return { moves: best, spent: allowance - Math.max(0, remaining) };
   }
@@ -1079,14 +1186,13 @@ for (let number = 1; number <= 10; number++) {
   const id = `i${String(number).padStart(3, '0')}`;
   const cube = Cube.fromFacelets(readFileSync(join(input, id, 'cube.txt'), 'utf8').trim());
   if (!cube) throw new Error(`${id}/cube.txt does not describe a cube`);
-  const instance = { id, cube, moves: solver.seed(cube), spent: 0 };
+  const instance = { id, cube, moves: solver.seed(cube) };
   instances.push(instance);
   save(instance);
 }
 
 let setWork = SET_IMPROVEMENT_WORK;
 function spend(instance, result) {
-  instance.spent += result.spent;
   setWork -= result.spent;
   if (result.moves.length === instance.moves.length) return;
   instance.moves = result.moves;
@@ -1105,15 +1211,51 @@ for (const instance of instances) {
 }
 
 const harder = instances.filter(instance => instance.moves.length > 16).sort((a, b) => b.moves.length - a.moves.length);
-for (const [index, instance] of harder.entries()) {
-  if (setWork <= 0) break;
-  const allowance = Math.min(CUBE_IMPROVEMENT_WORK - instance.spent, Math.floor(setWork / (harder.length - index)));
-  const bridgeWork = Math.min(65_000_000, allowance);
-  const result = solver.bridge(instance.cube, instance.moves, bridgeWork);
+const refinable = [];
+for (const instance of harder) {
+  const length = instance.moves.length;
+  if (length < 19) continue;
+  spend(instance, solver.bridge(instance.cube, instance.moves, Math.min(QUICK_BRIDGE_WORK, setWork)));
+  if (instance.moves.length >= 19 && instance.moves.length < length) refinable.push(instance);
+}
+
+for (const instance of refinable) {
+  spend(instance, solver.refine(instance.cube, instance.moves, Math.min(REFINE_WORK, setWork)));
+}
+
+const refined = refinable.filter(instance => instance.moves.length === 18);
+let extendedWork = Math.min(EXTENDED_BRIDGE_WORK, setWork);
+const longest = harder.filter(instance => instance.moves.length >= 19);
+for (const instance of longest) {
+  const allowance = Math.min(STAGGERED_BRIDGE_WORK, extendedWork);
+  const result = solver.bridge(instance.cube, instance.moves, allowance, 'staggered');
+  extendedWork -= result.spent;
   spend(instance, result);
 }
-const longest = harder.filter(instance => instance.moves.length >= 19);
-for (const [index, instance] of longest.entries()) {
-  const allowance = Math.min(CUBE_IMPROVEMENT_WORK - instance.spent, Math.floor(setWork / (longest.length - index)));
-  spend(instance, solver.refine(instance.cube, instance.moves, allowance));
+const pending = longest.filter(instance => instance.moves.length >= 19);
+for (const [index, instance] of pending.entries()) {
+  const allowance = Math.floor(extendedWork / (pending.length - index));
+  const result = solver.bridge(instance.cube, instance.moves, allowance, 'extended');
+  extendedWork -= result.spent;
+  spend(instance, result);
+}
+
+let offsetWork = Math.min(OFFSET_BRIDGE_WORK, setWork);
+for (const [index, instance] of refined.entries()) {
+  const allowance = Math.floor(offsetWork / (refined.length - index));
+  const result = solver.bridge(instance.cube, instance.moves, allowance, 'offset');
+  offsetWork -= result.spent;
+  spend(instance, result);
+}
+
+const balanced = harder.filter(instance => instance.moves.length >= 18);
+for (const [index, instance] of balanced.entries()) {
+  const allowance = Math.min(BALANCED_BRIDGE_WORK, Math.floor(setWork / (balanced.length - index)));
+  spend(instance, solver.bridge(instance.cube, instance.moves, allowance, 'balanced'));
+}
+
+const unresolved = harder.filter(instance => instance.moves.length >= 19);
+for (const [index, instance] of unresolved.entries()) {
+  const allowance = Math.min(RESCUE_BRIDGE_WORK, Math.floor(setWork / (unresolved.length - index)));
+  spend(instance, solver.bridge(instance.cube, instance.moves, allowance, 'rescue'));
 }
